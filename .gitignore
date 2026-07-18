@@ -2,7 +2,6 @@
 target/
 
 # C++ / CMake build artifacts
-ueberzugpp/build/
 **/build/
 build/
 
