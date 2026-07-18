@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
     collections::HashMap,
 };
-use crossterm::event::{self, Event, KeyCode, KeyModifiers, KeyEventKind, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers, KeyEventKind, MouseEventKind, MouseButton};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
@@ -48,6 +48,10 @@ pub struct AppState {
     pub image_rotation:  u32,      // 0 / 90 / 180 / 270 degrees
     pub image_flip_h:    bool,     // 'f' flips horizontally
     pub preview_scroll:  usize,    // manual scroll offset for preview pane
+    
+    // Layout and resizing state
+    pub dragging_divider: Option<usize>,
+    pub column_ratios:    Vec<f32>,
 }
 
 impl AppState {
@@ -76,6 +80,8 @@ impl AppState {
             image_rotation: 0,
             image_flip_h:   false,
             preview_scroll: 0,
+            dragging_divider: None,
+            column_ratios:    vec![0.10, 0.10, 0.12, 0.18, 0.50],
         })
     }
 
@@ -217,6 +223,56 @@ impl AppState {
                 match mouse.kind {
                     MouseEventKind::ScrollDown => self.move_down(),
                     MouseEventKind::ScrollUp => self.move_up(),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let (term_w, _) = crossterm::terminal::size().unwrap_or((100, 30));
+                        let boundaries = self.get_column_boundaries(term_w);
+                        // Check if mouse.column is near any boundary (except the last one which is screen edge)
+                        for (idx, &bound) in boundaries.iter().enumerate().take(boundaries.len().saturating_sub(1)) {
+                            if mouse.column == bound || mouse.column == bound.saturating_sub(1) || mouse.column == bound.saturating_add(1) {
+                                self.dragging_divider = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(idx) = self.dragging_divider {
+                            let (term_w, _) = crossterm::terminal::size().unwrap_or((100, 30));
+                            let boundaries = self.get_column_boundaries(term_w);
+                            if idx < boundaries.len().saturating_sub(1) {
+                                let old_bound = boundaries[idx];
+                                let new_bound = mouse.column;
+                                if new_bound != old_bound && new_bound > 0 && new_bound < term_w {
+                                    // Calculate delta in ratio space
+                                    let delta_ratio = (new_bound as f32 - old_bound as f32) / term_w as f32;
+                                    
+                                    // Map idx to ratio index
+                                    let num = self.levels.len();
+                                    let start = if num > 4 { num - 4 } else { 0 };
+                                    let panes = &self.levels[start..];
+                                    let np = panes.len();
+                                    let has_preview = panes.last().map_or(false, |l| !l.files.is_empty());
+                                    let n_cols = if has_preview { np + 1 } else { np };
+                                    
+                                    let start_ratio_idx = 5 - n_cols;
+                                    let ratio_idx_left = start_ratio_idx + idx;
+                                    let ratio_idx_right = ratio_idx_left + 1;
+                                    
+                                    // Adjust the ratios
+                                    let val_left = self.column_ratios[ratio_idx_left] + delta_ratio;
+                                    let val_right = self.column_ratios[ratio_idx_right] - delta_ratio;
+                                    
+                                    // Enforce a minimum column size (e.g. 5% of screen width)
+                                    if val_left > 0.05 && val_right > 0.05 {
+                                        self.column_ratios[ratio_idx_left] = val_left;
+                                        self.column_ratios[ratio_idx_right] = val_right;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        self.dragging_divider = None;
+                    }
                     _ => {}
                 }
             }
@@ -234,6 +290,7 @@ impl AppState {
         }
         if current.selected + 1 < current.files.len() {
             current.selected += 1;
+            self.reset_image_state();
         }
     }
 
@@ -241,6 +298,7 @@ impl AppState {
         let current = self.current_mut();
         if current.selected > 0 {
             current.selected -= 1;
+            self.reset_image_state();
         }
     }
 
@@ -301,13 +359,21 @@ impl AppState {
     }
 
     fn jump_top(&mut self) {
-        self.current_mut().selected = 0;
+        let current = self.current_mut();
+        if current.selected != 0 {
+            current.selected = 0;
+            self.reset_image_state();
+        }
     }
 
     fn jump_bottom(&mut self) {
         let current = self.current_mut();
         if !current.files.is_empty() {
-            current.selected = current.files.len() - 1;
+            let last = current.files.len() - 1;
+            if current.selected != last {
+                current.selected = last;
+                self.reset_image_state();
+            }
         }
     }
 
@@ -316,12 +382,20 @@ impl AppState {
         if current.files.is_empty() {
             return;
         }
-        current.selected = (current.selected + 10).min(current.files.len() - 1);
+        let target = (current.selected + 10).min(current.files.len() - 1);
+        if current.selected != target {
+            current.selected = target;
+            self.reset_image_state();
+        }
     }
 
     fn page_up(&mut self) {
         let current = self.current_mut();
-        current.selected = current.selected.saturating_sub(10);
+        let target = current.selected.saturating_sub(10);
+        if current.selected != target {
+            current.selected = target;
+            self.reset_image_state();
+        }
     }
 
     fn go_home(&mut self) -> anyhow::Result<()> {
@@ -390,6 +464,39 @@ impl AppState {
         self.image_flip_h   = false;
         self.edit_mode      = false;
         self.preview_scroll = 0;
+    }
+
+    /// Calculate the visual boundaries of all columns in character cells
+    pub fn get_column_boundaries(&self, term_width: u16) -> Vec<u16> {
+        let num = self.levels.len();
+        let start = if num > 4 { num - 4 } else { 0 };
+        let panes = &self.levels[start..];
+        let np = panes.len();
+        let has_preview = panes.last().map_or(false, |l| !l.files.is_empty());
+        let n_cols = if has_preview { np + 1 } else { np };
+
+        if n_cols == 0 {
+            return Vec::new();
+        }
+
+        // Get default or custom ratios for the visible columns
+        let start_idx = 5 - n_cols;
+        let mut sub_ratios = self.column_ratios[start_idx..].to_vec();
+        let sum: f32 = sub_ratios.iter().sum();
+        if sum > 0.0 {
+            for r in sub_ratios.iter_mut() {
+                *r /= sum;
+            }
+        }
+
+        let mut boundaries = Vec::new();
+        let mut current_x = 0.0;
+        for r in sub_ratios.iter() {
+            let col_width = r * term_width as f32;
+            current_x += col_width;
+            boundaries.push(current_x.round() as u16);
+        }
+        boundaries
     }
 }
 

@@ -111,14 +111,21 @@ fn draw_panes(f: &mut Frame, app: &AppState, area: Rect) {
 
     let has_preview = panes.last().map_or(false, |l| !l.files.is_empty());
 
-    let mut constraints: Vec<Constraint> = panes.iter().enumerate().map(|(i, _)| {
-        if i == np - 1 { Constraint::Percentage(22) }
-        else            { Constraint::Percentage(14) }
-    }).collect();
+    let n_cols = if has_preview { np + 1 } else { np };
 
-    if has_preview {
-        constraints.push(Constraint::Min(0));
+    // Get the normalized column ratios from AppState!
+    let start_idx = 5 - n_cols;
+    let mut sub_ratios = app.column_ratios[start_idx..].to_vec();
+    let sum: f32 = sub_ratios.iter().sum();
+    if sum > 0.0 {
+        for r in sub_ratios.iter_mut() {
+            *r /= sum;
+        }
     }
+
+    let constraints: Vec<Constraint> = sub_ratios.iter().map(|&r| {
+        Constraint::Percentage((r * 100.0) as u16)
+    }).collect();
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -183,9 +190,23 @@ fn draw_dir_pane(f: &mut Frame, level: &DirLevel, is_current: bool, area: Rect) 
             if is_selected {
                 let color = if is_current { Color::Cyan } else { Color::Rgb(88, 91, 112) };
                 let fg_color = if is_current { Color::Black } else { Color::White };
+                
+                let display_width = if p.is_dir {
+                    2 + 1 + raw_name.chars().count() // "📂" (2) + " " (1) + name
+                } else {
+                    let ext = p.path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    let icon = file_icon(ext);
+                    let icon_w = if icon.is_empty() { 0 } else { 2 };
+                    icon_w + 1 + raw_name.chars().count()
+                };
+
+                let inner_w = (area.width as usize).saturating_sub(2);
+                let pad_w = (inner_w.saturating_sub(3)).saturating_sub(display_width);
+                let padded_text = format!(" {}{}", display, " ".repeat(pad_w));
+
                 let spans = vec![
                     Span::styled("", Style::default().fg(color)),
-                    Span::styled(format!(" {}", display), Style::default().fg(fg_color).bg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(padded_text, Style::default().fg(fg_color).bg(color).add_modifier(Modifier::BOLD)),
                     Span::styled("", Style::default().fg(color)),
                 ];
                 ListItem::new(Line::from(spans))
