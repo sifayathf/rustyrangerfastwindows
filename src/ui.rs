@@ -30,7 +30,7 @@ impl Widget for ImageWidget {
 
         let resized = self.img.resize(
             target_w, target_h,
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::Lanczos3,
         );
         let rgb = resized.to_rgb8();
         let (iw, ih) = rgb.dimensions();
@@ -307,20 +307,28 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
         matches!(ext.as_str(), "jpg"|"jpeg"|"png"|"bmp"|"gif"|"webp"|"tiff"|"tif"|"ico")
     };
 
+    let name = selected.path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let meta = std::fs::metadata(&selected.path);
+    let size_str = meta.as_ref()
+        .map(|m| preview::human_size(m.len()))
+        .unwrap_or_default();
+    let ext = selected.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_uppercase();
+
     let title = if is_image {
         let zoom_pct = (app.image_zoom * 100.0) as u32;
         let rot_str  = if app.image_rotation > 0 { format!(" ↺{}°", app.image_rotation) } else { String::new() };
         let flip_str = if app.image_flip_h { " ⇆" } else { "" };
-        format!(" Preview │ {}%{}{}  (+/-  r/R  f  0) ", zoom_pct, rot_str, flip_str)
+        format!(" Preview │ {} │ {} ({}) │ {}%{}{}  (+/- · r/R · f · 0) ", name, size_str, ext, zoom_pct, rot_str, flip_str)
     } else if app.edit_mode {
-        " Preview │ ✏ EDITING — Ctrl+S save  Esc cancel ".to_string()
+        format!(" Preview │ {} │ {} │ ✏ EDITING (Ctrl+S:save · Esc:cancel) ", name, size_str)
     } else {
         let is_text = crate::state::is_text_or_code(&selected.path);
         if is_text {
-            " Preview │ e:edit  [/] or [?]:scroll ".to_string()
+            format!(" Preview │ {} │ {} │ e:edit · [/] or [?]:scroll ", name, size_str)
         } else {
-            let ext = selected.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_uppercase();
-            format!(" Preview │ {} ", ext)
+            format!(" Preview │ {} │ {} ({}) ", name, size_str, ext)
         }
     };
 

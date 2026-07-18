@@ -127,91 +127,21 @@ pub fn render(p: &PathBuf, rotation: u32, flip_h: bool) -> PreviewContent {
 
 // ── Metadata header ───────────────────────────────────────────────────────────
 
-fn meta_header(p: &PathBuf) -> Vec<Line<'static>> {
-    let name = p.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let meta = fs::metadata(p);
-    let size_str = meta.as_ref()
-        .map(|m| human_size(m.len()))
-        .unwrap_or_default();
-
-    // SHA256 — skip files > 50 MB
-    let hash_str = meta.as_ref().ok().and_then(|m| {
-        if m.len() > 50 * 1024 * 1024 { return None; }
-        fs::read(p).ok().map(|bytes| {
-            use sha2::{Sha256, Digest};
-            let mut h = Sha256::new();
-            h.update(&bytes);
-            format!("SHA256: {}…", &hex::encode(h.finalize())[..16])
-        })
-    }).unwrap_or_default();
-
-    let link_str = fs::read_link(p)
-        .ok()
-        .map(|t| format!("  → {}", t.display()))
-        .unwrap_or_default();
-
-    let date_str = meta.as_ref()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t: std::time::SystemTime| {
-            let secs = t.duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_secs();
-            let (y, mo, day, h, mi) = epoch_to_datetime(secs);
-            format!("{:02} {} {}  {:02}:{:02}", day, month_abbr(mo), y, h, mi)
-        })
-        .unwrap_or_default();
-
-    let dim  = Style::default().fg(Color::Rgb(108, 112, 134));
-    let bold = Style::default().fg(Color::Rgb(205, 214, 244)).add_modifier(Modifier::BOLD);
-    let hash_style = Style::default().fg(Color::Rgb(88, 91, 112));
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("━ ".to_string(), dim),
-            Span::styled(name, bold),
-            Span::styled(link_str, dim),
-        ]),
-        Line::from(vec![
-            Span::styled(format!("  {}   {}", size_str, date_str), dim),
-        ]),
-    ];
-    if !hash_str.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {}", hash_str), hash_style),
-        ]));
-    }
-    lines.push(Line::from(Span::styled("─".repeat(60), dim)));
-    lines
+pub fn meta_header(_p: &PathBuf) -> Vec<Line<'static>> {
+    Vec::new()
 }
 
-fn human_size(n: u64) -> String {
+pub fn human_size(n: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
     for &u in UNITS {
         if v < 1024.0 { return format!("{:.1} {}", v, u); }
         v /= 1024.0;
     }
-    format!("{:.1} PB", v)
+    format!("{:.1} TB", v * 1024.0)
 }
 
-fn epoch_to_datetime(secs: u64) -> (u64, u8, u8, u8, u8) {
-    let mi  = ((secs / 60) % 60) as u8;
-    let h   = ((secs / 3600) % 24) as u8;
-    let days = secs / 86400;
-    let year = 1970 + days / 365;
-    let doy  = days % 365;
-    let mo   = ((doy / 30) + 1).min(12) as u8;
-    let day  = (doy % 30 + 1) as u8;
-    (year, mo, day, h, mi)
-}
 
-fn month_abbr(m: u8) -> &'static str {
-    ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
-        .get(m.saturating_sub(1) as usize).unwrap_or(&"???")
-}
 
 // ── Syntax highlighting ───────────────────────────────────────────────────────
 
