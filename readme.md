@@ -67,7 +67,7 @@ This edition features a cross-platform backend optimized for Windows terminal en
 ### Running & Building
 1.  **Clone the Repository**:
     ```bash
-    git clone https://github.com/your-username/rustyrangerfastwindows.git
+    git clone https://github.com/sifayathf/rustyrangerfastwindows.git
     cd rustyrangerfastwindows
     ```
 2.  **Build in Release Mode**:
