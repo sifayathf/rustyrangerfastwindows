@@ -1,0 +1,470 @@
+// ================= src/state.rs =================
+use std::{
+    path::PathBuf, fs,
+    time::{Duration, Instant},
+    collections::HashMap,
+};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers, KeyEventKind, MouseEventKind};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+
+// ── Directory listing cache ───────────────────────────────────────────────────
+// TTL prevents re-reading the filesystem every frame when the preview pane
+// hovers over a directory. Cap stops UI freezes on System32-sized folders.
+
+const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_DIR_ENTRIES: usize  = 3_000;
+
+struct DirCacheEntry {
+    entries: Vec<PathBuf>,
+    at:      Instant,
+}
+
+static DIR_CACHE: Lazy<Mutex<HashMap<PathBuf, DirCacheEntry>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+pub struct DirLevel {
+    pub path: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub selected: usize,
+}
+
+pub struct AppState {
+    pub levels:        Vec<DirLevel>,
+    pub current_level: usize,
+    last_event_time:   Instant,
+
+    // Preview interaction state
+    pub edit_mode:       bool,     // 'e' toggles text edit mode
+    pub pending_save:    bool,     // Ctrl+S requested a save
+    pub image_zoom:      f32,      // 1.0 = 100%; +/- adjust
+    pub image_rotation:  u32,      // 0 / 90 / 180 / 270 degrees
+    pub image_flip_h:    bool,     // 'f' flips horizontally
+    pub preview_scroll:  usize,    // manual scroll offset for preview pane
+}
+
+impl AppState {
+    pub fn new() -> anyhow::Result<Self> {
+        let home = dirs::home_dir().unwrap_or_else(|| {
+            #[cfg(windows)]
+            { PathBuf::from("C:\\") }
+            #[cfg(not(windows))]
+            { PathBuf::from("/") }
+        });
+        let files = list_dir(&home)?;
+
+        let level = DirLevel {
+            path: home,
+            files,
+            selected: 0,
+        };
+
+        Ok(Self {
+            levels:         vec![level],
+            current_level:  0,
+            last_event_time: Instant::now(),
+            edit_mode:      false,
+            pending_save:   false,
+            image_zoom:     1.0,
+            image_rotation: 0,
+            image_flip_h:   false,
+            preview_scroll: 0,
+        })
+    }
+
+    pub fn current(&self) -> &DirLevel {
+        &self.levels[self.current_level]
+    }
+
+    pub fn current_mut(&mut self) -> &mut DirLevel {
+        &mut self.levels[self.current_level]
+    }
+
+    pub fn handle_events(&mut self) -> anyhow::Result<bool> {
+        // Poll with timeout to prevent blocking forever
+        if !event::poll(Duration::from_millis(100))? {
+            return Ok(false);
+        }
+
+        match event::read()? {
+            Event::Key(key) => {
+                // Only process KeyPress events — ignore KeyRelease/KeyRepeat.
+                // Critical on Windows: prevents double-triggering.
+                if key.kind != KeyEventKind::Press {
+                    return Ok(false);
+                }
+
+                self.last_event_time = Instant::now();
+
+                match (key.code, key.modifiers) {
+                    // ── Quit ────────────────────────────────────────────────
+                    // Only allow quit when NOT in text edit mode
+                    (KeyCode::Char('q'), KeyModifiers::NONE) if !self.edit_mode => return Ok(true),
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+                    (KeyCode::Esc, _) if self.edit_mode => {
+                        // Escape cancels edit mode without saving
+                        self.edit_mode = false;
+                    }
+                    (KeyCode::Esc, _) => return Ok(true),
+
+                    // ── Text edit mode ───────────────────────────────────────
+                    // 'e' toggles edit mode when hovering a text/code file
+                    (KeyCode::Char('e'), KeyModifiers::NONE) if !self.edit_mode => {
+                        if let Some(p) = self.selected_file() {
+                            if is_text_or_code(&p) {
+                                self.edit_mode = true;
+                            }
+                        }
+                    }
+                    // Ctrl+S saves the current file in edit mode
+                    (KeyCode::Char('s'), KeyModifiers::CONTROL) if self.edit_mode => {
+                        self.pending_save = true;
+                    }
+
+                    // ── Image controls ───────────────────────────────────────
+                    // Only active when hovering an image file
+                    (KeyCode::Char('+'), KeyModifiers::NONE)
+                    | (KeyCode::Char('='), KeyModifiers::NONE) => {
+                        if self.is_image_selected() {
+                            self.image_zoom = (self.image_zoom * 1.25).min(8.0);
+                        }
+                    }
+                    (KeyCode::Char('-'), KeyModifiers::NONE) => {
+                        if self.is_image_selected() {
+                            self.image_zoom = (self.image_zoom / 1.25).max(0.1);
+                        }
+                    }
+                    (KeyCode::Char('0'), KeyModifiers::NONE) => {
+                        // Fit to pane (reset zoom)
+                        self.image_zoom = 1.0;
+                    }
+                    (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                        // Rotate 90° clockwise
+                        if self.is_image_selected() {
+                            self.image_rotation = (self.image_rotation + 90) % 360;
+                        }
+                    }
+                    (KeyCode::Char('R'), KeyModifiers::SHIFT) => {
+                        // Rotate 90° counter-clockwise
+                        if self.is_image_selected() {
+                            self.image_rotation = (self.image_rotation + 270) % 360;
+                        }
+                    }
+                    (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                        // Flip horizontal
+                        if self.is_image_selected() {
+                            self.image_flip_h = !self.image_flip_h;
+                        }
+                    }
+
+                    // ── Navigation — only when NOT editing ──────────────────
+                    (KeyCode::Down, _) if !self.edit_mode => self.move_down(),
+                    (KeyCode::Up, _)   if !self.edit_mode => self.move_up(),
+                    (KeyCode::Left, _) if !self.edit_mode => { self.go_left()?; self.reset_image_state(); }
+                    (KeyCode::Right, _) | (KeyCode::Enter, _) if !self.edit_mode => { self.go_right()?; self.reset_image_state(); }
+
+                    // ── Navigation — Vim keys ────────────────────────────────
+                    (KeyCode::Char('j'), KeyModifiers::NONE) if !self.edit_mode => self.move_down(),
+                    (KeyCode::Char('k'), KeyModifiers::NONE) if !self.edit_mode => self.move_up(),
+                    (KeyCode::Char('h'), KeyModifiers::NONE) if !self.edit_mode => { self.go_left()?; self.reset_image_state(); }
+                    (KeyCode::Char('l'), KeyModifiers::NONE) if !self.edit_mode => { self.go_right()?; self.reset_image_state(); }
+
+                    // ── Jump top / bottom ────────────────────────────────────
+                    (KeyCode::Char('g'), KeyModifiers::NONE) if !self.edit_mode => self.jump_top(),
+                    (KeyCode::Char('G'), KeyModifiers::SHIFT) if !self.edit_mode => self.jump_bottom(),
+
+                    // ── Page navigation ──────────────────────────────────────
+                    (KeyCode::PageDown, _)
+                    | (KeyCode::Char('d'), KeyModifiers::CONTROL) if !self.edit_mode => {
+                        self.page_down()
+                    }
+                    (KeyCode::PageUp, _)
+                    | (KeyCode::Char('u'), KeyModifiers::CONTROL) if !self.edit_mode => {
+                        self.page_up()
+                    }
+
+                    // ── Preview scroll ───────────────────────────────────────
+                    (KeyCode::Char(']'), KeyModifiers::NONE) => {
+                        self.preview_scroll = self.preview_scroll.saturating_add(5);
+                    }
+                    (KeyCode::Char('['), KeyModifiers::NONE) => {
+                        self.preview_scroll = self.preview_scroll.saturating_sub(5);
+                    }
+
+                    // ── Home directory ───────────────────────────────────────
+                    (KeyCode::Char('~'), KeyModifiers::SHIFT) if !self.edit_mode => self.go_home()?,
+
+                    // ── Root / Drives ────────────────────────────────────────
+                    (KeyCode::Char('/'), KeyModifiers::NONE) if !self.edit_mode => {
+                        #[cfg(windows)]
+                        self.go_drives()?;
+                        #[cfg(not(windows))]
+                        self.go_root()?;
+                    }
+
+                    _ => {}
+                }
+            }
+            Event::Mouse(mouse) => {
+                self.last_event_time = Instant::now();
+                match mouse.kind {
+                    MouseEventKind::ScrollDown => self.move_down(),
+                    MouseEventKind::ScrollUp => self.move_up(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    // ── Movement helpers ──────────────────────────────────────────────────────
+
+    fn move_down(&mut self) {
+        let current = self.current_mut();
+        if current.files.is_empty() {
+            return;
+        }
+        if current.selected + 1 < current.files.len() {
+            current.selected += 1;
+        }
+    }
+
+    fn move_up(&mut self) {
+        let current = self.current_mut();
+        if current.selected > 0 {
+            current.selected -= 1;
+        }
+    }
+
+    fn go_right(&mut self) -> anyhow::Result<()> {
+        let current = self.current();
+        if current.files.is_empty() {
+            return Ok(());
+        }
+
+        let selected_path = current.files[current.selected].clone();
+
+        if selected_path.is_dir() {
+            let files = list_dir(&selected_path)?;
+
+            let new_level = DirLevel {
+                path: selected_path,
+                files,
+                selected: 0,
+            };
+
+            // Discard levels to the right when branching
+            self.levels.truncate(self.current_level + 1);
+            self.levels.push(new_level);
+            self.current_level += 1;
+        }
+        Ok(())
+    }
+
+    fn go_left(&mut self) -> anyhow::Result<()> {
+        if self.current_level > 0 {
+            self.current_level -= 1;
+            // Truncate the trailing levels so the right-hand preview pane
+            // immediately reflects the currently selected item in the new level.
+            self.levels.truncate(self.current_level + 1);
+        } else {
+            // At leftmost level — navigate up to parent
+            let current = self.current();
+            if let Some(parent) = current.path.parent() {
+                let parent_path = parent.to_path_buf();
+                let files = list_dir(&parent_path)?;
+
+                // Keep the cursor on the directory we came from
+                let selected = files.iter()
+                    .position(|p| p == &current.path)
+                    .unwrap_or(0);
+
+                let new_level = DirLevel {
+                    path: parent_path,
+                    files,
+                    selected,
+                };
+
+                self.levels.insert(0, new_level);
+                self.current_level += 1; // adjust index after insert
+            }
+        }
+        Ok(())
+    }
+
+    fn jump_top(&mut self) {
+        self.current_mut().selected = 0;
+    }
+
+    fn jump_bottom(&mut self) {
+        let current = self.current_mut();
+        if !current.files.is_empty() {
+            current.selected = current.files.len() - 1;
+        }
+    }
+
+    fn page_down(&mut self) {
+        let current = self.current_mut();
+        if current.files.is_empty() {
+            return;
+        }
+        current.selected = (current.selected + 10).min(current.files.len() - 1);
+    }
+
+    fn page_up(&mut self) {
+        let current = self.current_mut();
+        current.selected = current.selected.saturating_sub(10);
+    }
+
+    fn go_home(&mut self) -> anyhow::Result<()> {
+        if let Some(home) = dirs::home_dir() {
+            let files = list_dir(&home)?;
+            self.levels = vec![DirLevel {
+                path: home,
+                files,
+                selected: 0,
+            }];
+            self.current_level = 0;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn go_root(&mut self) -> anyhow::Result<()> {
+        let root = PathBuf::from("/");
+        let files = list_dir(&root)?;
+        self.levels = vec![DirLevel {
+            path: root,
+            files,
+            selected: 0,
+        }];
+        self.current_level = 0;
+        Ok(())
+    }
+
+    /// Windows: enumerate available drive letters and present them as a
+    /// synthetic top-level directory listing.
+    #[cfg(windows)]
+    fn go_drives(&mut self) -> anyhow::Result<()> {
+        let drives = list_windows_drives();
+        // Use a sentinel path to indicate "drives root"
+        let drives_root = PathBuf::from("\\\\drives");
+        self.levels = vec![DirLevel {
+            path: drives_root,
+            files: drives,
+            selected: 0,
+        }];
+        self.current_level = 0;
+        Ok(())
+    }
+
+    // ── Preview helper methods ────────────────────────────────────────────────
+
+    /// Returns the currently selected file path if any
+    pub fn selected_file(&self) -> Option<PathBuf> {
+        let cur = self.current();
+        if cur.files.is_empty() { return None; }
+        let p = &cur.files[cur.selected];
+        if p.is_file() { Some(p.clone()) } else { None }
+    }
+
+    /// True if the selected file is an image
+    fn is_image_selected(&self) -> bool {
+        self.selected_file().map_or(false, |p| {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            matches!(ext.as_str(), "jpg"|"jpeg"|"png"|"bmp"|"gif"|"webp"|"tiff"|"tif"|"ico")
+        })
+    }
+
+    /// Reset image transform state (called when navigating away)
+    pub fn reset_image_state(&mut self) {
+        self.image_zoom     = 1.0;
+        self.image_rotation = 0;
+        self.image_flip_h   = false;
+        self.edit_mode      = false;
+        self.preview_scroll = 0;
+    }
+}
+
+// ── Text/code extension check ─────────────────────────────────────────────────
+
+pub fn is_text_or_code(p: &PathBuf) -> bool {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    matches!(ext.as_str(),
+        "rs"|"py"|"js"|"ts"|"tsx"|"jsx"|"html"|"htm"|"css"|"scss"|
+        "json"|"toml"|"yaml"|"yml"|"sh"|"bash"|"zsh"|"ps1"|"bat"|
+        "c"|"cpp"|"h"|"hpp"|"java"|"kt"|"go"|"rb"|"php"|"cs"|"lua"|
+        "sql"|"xml"|"md"|"markdown"|"txt"|"log"|"ini"|"cfg"|"conf"|
+        "swift"|"dart"|"r"|"jl"|"hs"|"ex"|"exs"|"vue"|"svelte"|
+        "astro"|"rtf"|"csv"|"tsv"|"rst"
+    )
+}
+
+// ── Directory listing ─────────────────────────────────────────────────────────
+
+pub fn list_dir<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Vec<PathBuf>> {
+    let path_ref = path.as_ref();
+    let path_buf = path_ref.to_path_buf();
+
+    // Special sentinel for the Windows drives list
+    #[cfg(windows)]
+    if path_ref == std::path::Path::new("\\\\drives") {
+        return Ok(list_windows_drives());
+    }
+
+    // Return cached result if still fresh
+    {
+        let cache = DIR_CACHE.lock();
+        if let Some(entry) = cache.get(&path_buf) {
+            if entry.at.elapsed() < DIR_CACHE_TTL {
+                return Ok(entry.entries.clone());
+            }
+        }
+    }
+
+    let mut entries: Vec<_> = fs::read_dir(path_ref)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .take(MAX_DIR_ENTRIES) // cap to prevent Sort + UI lag on huge dirs
+        .collect();
+
+    // Sort: directories first, then files, both alphabetically (case-insensitive)
+    entries.sort_by(|a, b| {
+        match (a.is_dir(), b.is_dir()) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => {
+                let a_name = a.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                let b_name = b.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                a_name.cmp(&b_name)
+            }
+        }
+    });
+
+    // Store in cache
+    DIR_CACHE.lock().insert(path_buf, DirCacheEntry {
+        entries: entries.clone(),
+        at:      Instant::now(),
+    });
+
+    Ok(entries)
+}
+
+/// Enumerate all available Windows drive letters (A:\ … Z:\).
+#[cfg(windows)]
+pub fn list_windows_drives() -> Vec<PathBuf> {
+    // GetLogicalDrives() returns a bitmask — bit 0 = A, bit 1 = B, …, bit 25 = Z
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    let mask = unsafe { GetLogicalDrives() };
+    (0u32..26)
+        .filter(|&i| mask & (1 << i) != 0)
+        .map(|i| {
+            let letter = (b'A' + i as u8) as char;
+            PathBuf::from(format!("{}:\\", letter))
+        })
+        .collect()
+}

@@ -1,0 +1,3 @@
+[submodule "ueberzugpp"]
+	path = ueberzugpp
+	url = https://github.com/jstkdng/ueberzugpp.git
