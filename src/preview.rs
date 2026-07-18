@@ -143,6 +143,68 @@ pub fn human_size(n: u64) -> String {
 
 
 
+fn highlight_document_line(line: &str) -> Line<'static> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Line::from("");
+    }
+
+    // 1. Check for headings:
+    // If the line is relatively short, doesn't end with a period/comma/colon, and has letters.
+    // Also, if it has a high ratio of uppercase characters or is a section title.
+    let is_likely_heading = trimmed.len() < 50 
+        && !trimmed.ends_with('.') 
+        && !trimmed.ends_with(',')
+        && !trimmed.contains(':')
+        && trimmed.chars().any(|c| c.is_alphabetic())
+        && (trimmed.chars().filter(|c| c.is_uppercase()).count() as f32 / trimmed.len() as f32 > 0.2 || trimmed.len() < 25);
+
+    if is_likely_heading {
+        return Line::from(Span::styled(
+            line.to_string(),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        ));
+    }
+
+    // 2. Check for list items / bullets
+    if trimmed.starts_with('•') || trimmed.starts_with('-') || trimmed.starts_with('*') || 
+       (trimmed.chars().next().map_or(false, |c| c.is_numeric()) && trimmed.contains(". ")) {
+        // Find the index of the bullet/number separator
+        let sep_idx = if trimmed.starts_with('•') || trimmed.starts_with('-') || trimmed.starts_with('*') {
+            1
+        } else {
+            trimmed.find(". ").unwrap() + 2
+        };
+        
+        let bullet = &trimmed[..sep_idx];
+        let content = &trimmed[sep_idx..];
+        
+        return Line::from(vec![
+            Span::styled(format!("  {} ", bullet), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(content.to_string(), Style::default().fg(Color::Rgb(205, 214, 244))),
+        ]);
+    }
+
+    // 3. Normal paragraph text - check for emails/websites to highlight
+    if trimmed.contains('@') || trimmed.contains("http://") || trimmed.contains("https://") || trimmed.contains("www.") {
+        let mut spans = Vec::new();
+        for word in line.split_whitespace() {
+            if word.contains('@') || word.contains("://") || word.starts_with("www.") {
+                spans.push(Span::styled(format!("{} ", word), Style::default().fg(Color::Blue).add_modifier(Modifier::UNDERLINED)));
+            } else {
+                spans.push(Span::styled(format!("{} ", word), Style::default().fg(Color::Rgb(205, 214, 244))));
+            }
+        }
+        return Line::from(spans);
+    }
+
+    // Default: soft white paragraph text
+    Line::from(Span::styled(
+        line.to_string(),
+        Style::default().fg(Color::Rgb(205, 214, 244))
+    ))
+}
+
 // ── Syntax highlighting ───────────────────────────────────────────────────────
 
 fn highlight_code(text: &str, ext: &str) -> Vec<Line<'static>> {
@@ -576,7 +638,7 @@ fn render_pdf(p: &PathBuf) -> PreviewContent {
         Ok(bytes) => match pdf_extract::extract_text_from_mem(&bytes) {
             Ok(text) => {
                 lines.push(Line::from(Span::styled("📄  PDF Document", Style::default().fg(SH_FN))));
-                lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
+                lines.push(Line::from(Span::styled("─".repeat(50), Style::default().fg(SH_CMT))));
                 if text.trim().is_empty() {
                     lines.push(Line::from(Span::styled(
                         "  No extractable text (may be scanned/image-based)",
@@ -584,7 +646,7 @@ fn render_pdf(p: &PathBuf) -> PreviewContent {
                     )));
                 } else {
                     for l in text.lines().filter(|l| !l.trim().is_empty()).take(300) {
-                        lines.push(Line::from(Span::raw(l.to_string())));
+                        lines.push(highlight_document_line(l));
                     }
                 }
             }
@@ -629,9 +691,19 @@ fn render_docx(p: &PathBuf) -> PreviewContent {
     }
 
     lines.push(Line::from(Span::styled("📘  Word Document", Style::default().fg(SH_FN))));
-    lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
+    lines.push(Line::from(Span::styled("─".repeat(50), Style::default().fg(SH_CMT))));
+    
+    let mut last_was_empty = false;
     for l in xml_text(&xml).trim().lines().take(300) {
-        lines.push(Line::from(Span::raw(l.to_string())));
+        let is_empty = l.trim().is_empty();
+        if is_empty {
+            if last_was_empty { continue; }
+            last_was_empty = true;
+            lines.push(Line::from(""));
+        } else {
+            last_was_empty = false;
+            lines.push(highlight_document_line(l));
+        }
     }
     PreviewContent::Highlighted(lines)
 }
@@ -656,7 +728,7 @@ fn render_pptx(p: &PathBuf) -> PreviewContent {
     };
 
     lines.push(Line::from(Span::styled("📊  PowerPoint", Style::default().fg(SH_FN))));
-    lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
+    lines.push(Line::from(Span::styled("─".repeat(50), Style::default().fg(SH_CMT))));
 
     for slide_n in 1..=50u32 {
         let name = format!("ppt/slides/slide{}.xml", slide_n);
@@ -672,7 +744,7 @@ fn render_pptx(p: &PathBuf) -> PreviewContent {
         )));
         for l in xml_text(&xml).trim().lines().take(10) {
             if !l.trim().is_empty() {
-                lines.push(Line::from(Span::raw(format!("  {}", l))));
+                lines.push(highlight_document_line(l));
             }
         }
     }
@@ -691,7 +763,7 @@ fn render_excel(p: &PathBuf) -> PreviewContent {
                 Span::styled("📊  Sheets: ", Style::default().fg(SH_FN)),
                 Span::styled(sheets.join(", "), Style::default().fg(SH_STR)),
             ]));
-            lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
+            lines.push(Line::from(Span::styled("─".repeat(80), Style::default().fg(SH_CMT))));
 
             if let Some(first) = sheets.first() {
                 if let Ok(range) = wb.worksheet_range(first) {
@@ -701,8 +773,8 @@ fn render_excel(p: &PathBuf) -> PreviewContent {
                             .collect::<Vec<_>>()
                             .join("│");
                         if ri == 0 {
-                            lines.push(Line::from(Span::styled(formatted, Style::default().fg(SH_TYPE).add_modifier(Modifier::BOLD))));
-                            lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
+                            lines.push(Line::from(Span::styled(formatted.clone(), Style::default().fg(SH_TYPE).add_modifier(Modifier::BOLD))));
+                            lines.push(Line::from(Span::styled("─".repeat(formatted.len()), Style::default().fg(SH_CMT))));
                         } else {
                             let color = if ri % 2 == 0 { SH_FG } else { Color::Rgb(170, 175, 196) };
                             lines.push(Line::from(Span::styled(formatted, Style::default().fg(color))));
@@ -857,7 +929,9 @@ fn render_notebook(p: &PathBuf) -> PreviewContent {
             lines.extend(cell_lines.into_iter().take(20));
         } else {
             for l in source.lines().take(10) {
-                lines.push(Line::from(Span::raw(format!("  {}", l))));
+                if !l.trim().is_empty() {
+                    lines.push(highlight_document_line(l));
+                }
             }
         }
 
@@ -920,7 +994,7 @@ fn render_rtf(p: &PathBuf) -> PreviewContent {
     lines.push(Line::from(Span::styled("📄  RTF Document", Style::default().fg(SH_FN))));
     lines.push(Line::from(Span::styled("─".repeat(44), Style::default().fg(SH_CMT))));
     for l in out.lines().filter(|l| !l.trim().is_empty()).take(300) {
-        lines.push(Line::from(Span::raw(l.to_string())));
+        lines.push(highlight_document_line(l));
     }
     PreviewContent::Highlighted(lines)
 }

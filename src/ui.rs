@@ -24,9 +24,38 @@ impl Widget for ImageWidget {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 { return; }
 
-        let target_w = ((area.width as f32 * self.zoom) as u32).max(1)
-            .min(area.width as u32 * 4);
-        let target_h = ((area.height as u32 * 2) as f32 * self.zoom) as u32;
+        let (orig_w, orig_h) = (self.img.width(), self.img.height());
+        let max_w = (area.width as u32).max(1);
+        let max_h = (area.height as u32 * 2).max(1);
+
+        // Target dimensions: preserve natural aspect ratio
+        let mut target_w = (orig_w as f32 * self.zoom) as u32;
+        let mut target_h = (orig_h as f32 * self.zoom) as u32;
+
+        if self.zoom == 1.0 {
+            // Keep native 1:1 if it fits inside the pane, otherwise scale down
+            if target_w > max_w || target_h > max_h {
+                let ratio_w = max_w as f32 / orig_w as f32;
+                let ratio_h = max_h as f32 / orig_h as f32;
+                let ratio = ratio_w.min(ratio_h);
+                target_w = (orig_w as f32 * ratio) as u32;
+                target_h = (orig_h as f32 * ratio) as u32;
+            }
+        } else {
+            // Respect manual zoom factor
+            let zoom_max_w = (max_w as f32 * self.zoom) as u32;
+            let zoom_max_h = (max_h as f32 * self.zoom) as u32;
+            if target_w > zoom_max_w || target_h > zoom_max_h {
+                let ratio_w = zoom_max_w as f32 / orig_w as f32;
+                let ratio_h = zoom_max_h as f32 / orig_h as f32;
+                let ratio = ratio_w.min(ratio_h);
+                target_w = (orig_w as f32 * ratio) as u32;
+                target_h = (orig_h as f32 * ratio) as u32;
+            }
+        }
+
+        target_w = target_w.max(1);
+        target_h = target_h.max(1);
 
         let resized = self.img.resize(
             target_w, target_h,
@@ -35,12 +64,20 @@ impl Widget for ImageWidget {
         let rgb = resized.to_rgb8();
         let (iw, ih) = rgb.dimensions();
 
+        // Calculate offsets to center the image horizontally & vertically
+        let dx = (area.width.saturating_sub(iw as u16)) / 2;
+        let dy = (area.height.saturating_sub(((ih + 1) / 2) as u16)) / 2;
+
         for row in 0..area.height {
             for col in 0..area.width {
-                let px    = col as u32;
-                let top_y = row as u32 * 2;
+                if col < dx || col >= dx + iw as u16 || row < dy || row >= dy + ((ih + 1) / 2) as u16 {
+                    continue;
+                }
+
+                let px = (col - dx) as u32;
+                let top_y = (row - dy) as u32 * 2;
                 let bot_y = top_y + 1;
-                if px >= iw || top_y >= ih { break; }
+                if px >= iw || top_y >= ih { continue; }
 
                 let top = rgb.get_pixel(px, top_y);
                 let bot = if bot_y < ih { *rgb.get_pixel(px, bot_y) }
@@ -123,9 +160,12 @@ fn draw_panes(f: &mut Frame, app: &AppState, area: Rect) {
         }
     }
 
-    let constraints: Vec<Constraint> = sub_ratios.iter().map(|&r| {
+    let mut constraints: Vec<Constraint> = sub_ratios.iter().take(n_cols.saturating_sub(1)).map(|&r| {
         Constraint::Percentage((r * 100.0) as u16)
     }).collect();
+    if n_cols > 0 {
+        constraints.push(Constraint::Min(0));
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)

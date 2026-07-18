@@ -14,6 +14,7 @@ mod overlay;
 use state::AppState;
 
 fn main() -> anyhow::Result<()> {
+    std::env::set_var("COLORTERM", "truecolor");
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
