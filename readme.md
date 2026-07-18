@@ -34,12 +34,12 @@ This edition features a cross-platform backend optimized for Windows terminal en
 | `Ctrl + d` / `PageDown` | Page down through directory |
 | `Ctrl + u` / `PageUp` | Page up through directory |
 | `~` | Quick jump to your **Home** directory |
-| `/` | Show Windows Drives list (`This PC`) on Windows, or jump to root `/` on Unix |
+| `\` | Show Windows Drives list (`This PC`) on Windows, or jump to root `/` on Unix |
 
 ### 2. File Preview Interaction
 | Key | Action |
 | :--- | :--- |
-| `[` / `]` | Scroll preview text up / down |
+| `[` / `]` or `?` / `/` | Scroll preview text up / down |
 | `e` | **Edit mode** (Enter inline code/text editor on supported text files) |
 | `Ctrl + s` | Save edited file (Only when in Edit mode) |
 | `Esc` | Exit Edit mode without saving / Quit application (from general mode) |

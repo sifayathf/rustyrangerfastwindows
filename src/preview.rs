@@ -78,12 +78,12 @@ fn get_or_decode(path: &PathBuf, rotation: u32, flip_h: bool) -> Option<Arc<imag
 
 struct DirCache {
     path:    PathBuf,
-    entries: Vec<PathBuf>,
+    entries: Vec<crate::state::DirEntryInfo>,
 }
 
 static DIR_CACHE: Lazy<Mutex<Option<DirCache>>> = Lazy::new(|| Mutex::new(None));
 
-pub fn cached_list_dir(path: &PathBuf) -> Vec<PathBuf> {
+pub fn cached_list_dir(path: &PathBuf) -> Vec<crate::state::DirEntryInfo> {
     {
         let g = DIR_CACHE.lock();
         if let Some(c) = g.as_ref() {

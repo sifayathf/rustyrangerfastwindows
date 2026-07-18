@@ -15,8 +15,14 @@ use parking_lot::Mutex;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_DIR_ENTRIES: usize  = 3_000;
 
+#[derive(Clone)]
+pub struct DirEntryInfo {
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 struct DirCacheEntry {
-    entries: Vec<PathBuf>,
+    entries: Vec<DirEntryInfo>,
     at:      Instant,
 }
 
@@ -26,7 +32,7 @@ static DIR_CACHE: Lazy<Mutex<HashMap<PathBuf, DirCacheEntry>>> =
 #[derive(Clone)]
 pub struct DirLevel {
     pub path: PathBuf,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<DirEntryInfo>,
     pub selected: usize,
 }
 
@@ -185,10 +191,10 @@ impl AppState {
                     }
 
                     // ── Preview scroll ───────────────────────────────────────
-                    (KeyCode::Char(']'), KeyModifiers::NONE) => {
+                    (KeyCode::Char(']'), KeyModifiers::NONE) | (KeyCode::Char('/'), KeyModifiers::NONE) => {
                         self.preview_scroll = self.preview_scroll.saturating_add(5);
                     }
-                    (KeyCode::Char('['), KeyModifiers::NONE) => {
+                    (KeyCode::Char('['), KeyModifiers::NONE) | (KeyCode::Char('?'), KeyModifiers::NONE) | (KeyCode::Char('/'), KeyModifiers::SHIFT) => {
                         self.preview_scroll = self.preview_scroll.saturating_sub(5);
                     }
 
@@ -196,7 +202,7 @@ impl AppState {
                     (KeyCode::Char('~'), KeyModifiers::SHIFT) if !self.edit_mode => self.go_home()?,
 
                     // ── Root / Drives ────────────────────────────────────────
-                    (KeyCode::Char('/'), KeyModifiers::NONE) if !self.edit_mode => {
+                    (KeyCode::Char('\\'), KeyModifiers::NONE) if !self.edit_mode => {
                         #[cfg(windows)]
                         self.go_drives()?;
                         #[cfg(not(windows))]
@@ -244,13 +250,13 @@ impl AppState {
             return Ok(());
         }
 
-        let selected_path = current.files[current.selected].clone();
+        let selected_entry = &current.files[current.selected];
 
-        if selected_path.is_dir() {
-            let files = list_dir(&selected_path)?;
+        if selected_entry.is_dir {
+            let files = list_dir(&selected_entry.path)?;
 
             let new_level = DirLevel {
-                path: selected_path,
+                path: selected_entry.path.clone(),
                 files,
                 selected: 0,
             };
@@ -278,7 +284,7 @@ impl AppState {
 
                 // Keep the cursor on the directory we came from
                 let selected = files.iter()
-                    .position(|p| p == &current.path)
+                    .position(|e| e.path == current.path)
                     .unwrap_or(0);
 
                 let new_level = DirLevel {
@@ -362,12 +368,11 @@ impl AppState {
 
     // ── Preview helper methods ────────────────────────────────────────────────
 
-    /// Returns the currently selected file path if any
     pub fn selected_file(&self) -> Option<PathBuf> {
         let cur = self.current();
         if cur.files.is_empty() { return None; }
         let p = &cur.files[cur.selected];
-        if p.is_file() { Some(p.clone()) } else { None }
+        if !p.is_dir { Some(p.path.clone()) } else { None }
     }
 
     /// True if the selected file is an image
@@ -404,7 +409,7 @@ pub fn is_text_or_code(p: &PathBuf) -> bool {
 
 // ── Directory listing ─────────────────────────────────────────────────────────
 
-pub fn list_dir<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Vec<PathBuf>> {
+pub fn list_dir<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Vec<DirEntryInfo>> {
     let path_ref = path.as_ref();
     let path_buf = path_ref.to_path_buf();
 
@@ -426,18 +431,22 @@ pub fn list_dir<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Vec<PathBu
 
     let mut entries: Vec<_> = fs::read_dir(path_ref)?
         .filter_map(|e| e.ok())
-        .map(|e| e.path())
+        .map(|e| {
+            let path = e.path();
+            let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            DirEntryInfo { path, is_dir }
+        })
         .take(MAX_DIR_ENTRIES) // cap to prevent Sort + UI lag on huge dirs
         .collect();
 
     // Sort: directories first, then files, both alphabetically (case-insensitive)
     entries.sort_by(|a, b| {
-        match (a.is_dir(), b.is_dir()) {
+        match (a.is_dir, b.is_dir) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => {
-                let a_name = a.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-                let b_name = b.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                let a_name = a.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                let b_name = b.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
                 a_name.cmp(&b_name)
             }
         }
@@ -454,7 +463,7 @@ pub fn list_dir<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Vec<PathBu
 
 /// Enumerate all available Windows drive letters (A:\ … Z:\).
 #[cfg(windows)]
-pub fn list_windows_drives() -> Vec<PathBuf> {
+pub fn list_windows_drives() -> Vec<DirEntryInfo> {
     // GetLogicalDrives() returns a bitmask — bit 0 = A, bit 1 = B, …, bit 25 = Z
     extern "system" {
         fn GetLogicalDrives() -> u32;
@@ -464,7 +473,8 @@ pub fn list_windows_drives() -> Vec<PathBuf> {
         .filter(|&i| mask & (1 << i) != 0)
         .map(|i| {
             let letter = (b'A' + i as u8) as char;
-            PathBuf::from(format!("{}:\\", letter))
+            let path = PathBuf::from(format!("{}:\\", letter));
+            DirEntryInfo { path, is_dir: true }
         })
         .collect()
 }

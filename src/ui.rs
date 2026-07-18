@@ -3,9 +3,9 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Layout, Direction, Constraint, Rect},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Widget, Wrap},
+    widgets::{Block, Borders, BorderType, List, ListItem, Paragraph, Widget, Wrap},
     style::{Style, Color, Modifier},
-    text::Text,
+    text::{Text, Line, Span},
 };
 use std::sync::Arc;
 use crate::state::{AppState, DirLevel};
@@ -167,27 +167,36 @@ fn draw_dir_pane(f: &mut Frame, level: &DirLevel, is_current: bool, area: Rect) 
         .skip(scroll_start)
         .take(visible_h)
         .map(|(i, p)| {
-            let raw_name = p.file_name()
-                .unwrap_or_else(|| p.as_os_str())
+            let raw_name = p.path.file_name()
+                .unwrap_or_else(|| p.path.as_os_str())
                 .to_string_lossy()
                 .to_string();
 
-            let display = if p.is_dir() {
+            let display = if p.is_dir {
                 format!("📂 {}", raw_name)
             } else {
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let ext = p.path.extension().and_then(|s| s.to_str()).unwrap_or("");
                 format!("{} {}", file_icon(ext), raw_name)
             };
 
-            let style = if is_current && i == level.selected {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else if is_current {
-                Style::default().fg(Color::White)
+            let is_selected = i == level.selected;
+            if is_selected {
+                let color = if is_current { Color::Cyan } else { Color::Rgb(88, 91, 112) };
+                let fg_color = if is_current { Color::Black } else { Color::White };
+                let spans = vec![
+                    Span::styled("", Style::default().fg(color)),
+                    Span::styled(format!(" {}", display), Style::default().fg(fg_color).bg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled("", Style::default().fg(color)),
+                ];
+                ListItem::new(Line::from(spans))
             } else {
-                Style::default().fg(Color::DarkGray)
-            };
-
-            ListItem::new(display).style(style)
+                let style = if is_current {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                ListItem::new(format!("  {}", display)).style(style)
+            }
         })
         .collect();
 
@@ -195,6 +204,7 @@ fn draw_dir_pane(f: &mut Frame, level: &DirLevel, is_current: bool, area: Rect) 
         Block::default()
             .title(format!(" {} ", if title.is_empty() { "/" } else { &title }))
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(border_style),
     );
     f.render_widget(list, area);
@@ -208,7 +218,7 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
     if level.files.is_empty() {
         f.render_widget(
             Paragraph::new("Empty")
-                .block(Block::default().title(" Preview ").borders(Borders::ALL))
+                .block(Block::default().title(" Preview ").borders(Borders::ALL).border_type(BorderType::Rounded))
                 .style(Style::default().fg(Color::DarkGray)),
             area,
         );
@@ -218,17 +228,17 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
     let selected = &level.files[level.selected];
 
     // ── Directory preview ─────────────────────────────────────────────────────
-    if selected.is_dir() {
-        let children   = preview::cached_list_dir(selected);
-        let dir_count  = children.iter().filter(|p| p.is_dir()).count();
+    if selected.is_dir {
+        let children   = preview::cached_list_dir(&selected.path);
+        let dir_count  = children.iter().filter(|p| p.is_dir).count();
         let file_count = children.len() - dir_count;
         let img_count  = children.iter().filter(|p| {
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let ext = p.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
             matches!(ext.as_str(), "jpg"|"jpeg"|"png"|"gif"|"bmp"|"webp"|"tiff"|"tif")
         }).count();
 
         // Put stats in the title bar — compact, not taking content space
-        let dir_name = selected.file_name()
+        let dir_name = selected.path.file_name()
             .unwrap_or_default().to_string_lossy().to_string();
         let stats_title = if img_count > 0 {
             format!(" {} │ {} dirs  {} files  {} imgs ", dir_name, dir_count, file_count, img_count)
@@ -241,17 +251,17 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
         let items: Vec<ListItem> = children.iter()
             .take(visible_h)
             .map(|p| {
-                let name = p.file_name()
-                    .unwrap_or_else(|| p.as_os_str())
+                let name = p.path.file_name()
+                    .unwrap_or_else(|| p.path.as_os_str())
                     .to_string_lossy()
                     .to_string();
-                let (icon, color) = if p.is_dir() {
+                let (icon, color) = if p.is_dir {
                     ("📂 ", Color::White)
                 } else {
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    let ext = p.path.extension().and_then(|s| s.to_str()).unwrap_or("");
                     (file_icon(ext), Color::Rgb(180, 185, 200))
                 };
-                ListItem::new(format!("{}{}", icon, name))
+                ListItem::new(format!("  {}{}", icon, name))
                     .style(Style::default().fg(color))
             })
             .collect();
@@ -261,6 +271,7 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
                 Block::default()
                     .title(stats_title)
                     .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Green)),
             ),
             area,
@@ -270,7 +281,7 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
 
     // ── File preview ──────────────────────────────────────────────────────────
     let is_image = {
-        let ext = selected.extension()
+        let ext = selected.path.extension()
             .and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
         matches!(ext.as_str(), "jpg"|"jpeg"|"png"|"bmp"|"gif"|"webp"|"tiff"|"tif"|"ico")
     };
@@ -283,11 +294,11 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
     } else if app.edit_mode {
         " Preview │ ✏ EDITING — Ctrl+S save  Esc cancel ".to_string()
     } else {
-        let is_text = crate::state::is_text_or_code(selected);
+        let is_text = crate::state::is_text_or_code(&selected.path);
         if is_text {
-            " Preview │ e:edit  [/]:scroll ".to_string()
+            " Preview │ e:edit  [/] or [?]:scroll ".to_string()
         } else {
-            let ext = selected.extension().and_then(|s| s.to_str()).unwrap_or("").to_uppercase();
+            let ext = selected.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_uppercase();
             format!(" Preview │ {} ", ext)
         }
     };
@@ -295,6 +306,7 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(if app.edit_mode {
             Style::default().fg(Color::Yellow)
         } else {
@@ -306,7 +318,7 @@ fn draw_preview_pane(f: &mut Frame, app: &AppState, level: &DirLevel, area: Rect
 
     let scroll = app.preview_scroll as u16;
 
-    match preview::render(selected, app.image_rotation, app.image_flip_h) {
+    match preview::render(&selected.path, app.image_rotation, app.image_flip_h) {
         PreviewContent::Text(txt) => {
             let para = Paragraph::new(txt)
                 .wrap(Wrap { trim: false })
@@ -399,7 +411,7 @@ fn draw_status_bar(f: &mut Frame, app: &AppState, area: Rect) {
         format!(" {}/{} │ ✏ EDIT MODE: Ctrl+S save · Esc cancel", pos, count.max(1))
     } else {
         format!(
-            " {}/{} │ q:quit  ←↓↑→/hjkl  g/G:top/bot  ~:home  /:drives  [/]:preview scroll  e:edit",
+            " {}/{} │ q:quit  ←↓↑→/hjkl  g/G:top/bot  ~:home  \\:drives  [/] or [?]:scroll  e:edit",
             pos, count.max(1)
         )
     };
